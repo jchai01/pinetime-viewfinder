@@ -1,0 +1,15 @@
+[
+ {
+  "packets": 11279,
+  "payload": 244,
+  "seconds": 62.0,
+  "KBps": 44.4,
+  "lost": 0,
+  "order_ok": true,
+  "sec_min": 32.9,
+  "sec_p5": 35.9,
+  "sec_max": 56.9,
+  "longest_gap_ms": 121,
+  "extra_delay_p95_ms": 2442
+ }
+]

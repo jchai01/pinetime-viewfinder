@@ -1,0 +1,4 @@
+<!-- Reads the screen only when the watch asks for a photo, to find the camera's shutter button -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android" android:description="@string/shutter"
+  android:accessibilityEventTypes="typeWindowStateChanged" android:accessibilityFeedbackType="feedbackGeneric"
+  android:accessibilityFlags="flagReportViewIds" android:canRetrieveWindowContent="true"/>

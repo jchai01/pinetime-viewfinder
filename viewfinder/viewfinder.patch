@@ -1,0 +1,1320 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index e4a354d..aa26e0b 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -393,6 +393,8 @@ list(APPEND SOURCE_FILES
+         displayapp/screens/Steps.cpp
+         displayapp/screens/Timer.cpp
+         displayapp/screens/Dice.cpp
++        displayapp/screens/SpeedTest.cpp
++        displayapp/screens/Viewfinder.cpp
+         displayapp/screens/PassKey.cpp
+         displayapp/screens/Error.cpp
+         displayapp/screens/Alarm.cpp
+@@ -463,6 +465,9 @@ list(APPEND SOURCE_FILES
+         components/ble/BatteryInformationService.cpp
+         components/ble/FSService.cpp
+         components/ble/ImmediateAlertService.cpp
++        components/ble/SpeedTestService.cpp
++        components/ble/ViewfinderService.cpp
++        components/viewfinder/vfdecoder.c
+         components/ble/ServiceDiscovery.cpp
+         components/ble/HeartRateService.cpp
+         components/ble/MotionService.cpp
+@@ -533,6 +538,9 @@ list(APPEND RECOVERY_SOURCE_FILES
+         components/ble/BatteryInformationService.cpp
+         components/ble/FSService.cpp
+         components/ble/ImmediateAlertService.cpp
++        components/ble/SpeedTestService.cpp
++        components/ble/ViewfinderService.cpp
++        components/viewfinder/vfdecoder.c
+         components/ble/ServiceDiscovery.cpp
+         components/ble/NavigationService.cpp
+         components/ble/HeartRateService.cpp
+@@ -796,6 +804,14 @@ add_definitions(-D__STACK_SIZE=1024)
+ add_definitions(-D__HEAP_SIZE=0)
+ add_definitions(-DMYNEWT_VAL_BLE_LL_RFMGMT_ENABLE_TIME=1500)
+ add_definitions(-DLFS_CONFIG=libs/lfs_config.h)
++option(VF_EMU_INJECT "Take viewfinder packets from the emulator instead of the radio" OFF)
++if(VF_EMU_INJECT)
++  add_definitions(-DVF_EMU_INJECT)
++endif()
++option(BLE_FAST "Enable BLE data length extension and 2M PHY" OFF)
++if(BLE_FAST)
++  add_definitions(-DMYNEWT_VAL_BLE_LL_CFG_FEAT_DATA_LEN_EXT=1 -DMYNEWT_VAL_BLE_LL_CFG_FEAT_LE_2M_PHY=1)
++endif()
+ 
+ # _sbrk is purposefully not implemented so that builds fail when it is used
+ add_link_options(-Wl,-wrap=malloc -Wl,-wrap=free -Wl,-wrap=calloc -Wl,-wrap=realloc -Wl,-wrap=_malloc_r -Wl,-wrap=_sbrk)
+diff --git a/src/components/ble/NimbleController.cpp b/src/components/ble/NimbleController.cpp
+index 5059007..d0a1d8c 100644
+--- a/src/components/ble/NimbleController.cpp
++++ b/src/components/ble/NimbleController.cpp
+@@ -98,6 +98,8 @@ void NimbleController::Init() {
+   heartRateService.Init();
+   motionService.Init();
+   fsService.Init();
++  speedTestService.Init();
++  viewfinderService.Init();
+ 
+   int rc;
+   rc = ble_hs_util_ensure_addr(0);
+diff --git a/src/components/ble/NimbleController.h b/src/components/ble/NimbleController.h
+index 597ef0c..595ca83 100644
+--- a/src/components/ble/NimbleController.h
++++ b/src/components/ble/NimbleController.h
+@@ -20,6 +20,8 @@
+ #include "components/ble/MusicService.h"
+ #include "components/ble/NavigationService.h"
+ #include "components/ble/ServiceDiscovery.h"
++#include "components/ble/SpeedTestService.h"
++#include "components/ble/ViewfinderService.h"
+ #include "components/ble/MotionService.h"
+ #include "components/ble/SimpleWeatherService.h"
+ #include "components/fs/FS.h"
+@@ -106,6 +108,8 @@ namespace Pinetime {
+       HeartRateService heartRateService;
+       MotionService motionService;
+       FSService fsService;
++      SpeedTestService speedTestService;
++      ViewfinderService viewfinderService;
+       ServiceDiscovery serviceDiscovery;
+ 
+       uint8_t addrType;
+diff --git a/src/components/ble/SpeedTestService.cpp b/src/components/ble/SpeedTestService.cpp
+new file mode 100644
+index 0000000..690625e
+--- /dev/null
++++ b/src/components/ble/SpeedTestService.cpp
+@@ -0,0 +1,141 @@
++#include "components/ble/SpeedTestService.h"
++#include <FreeRTOS.h>
++#include <task.h>
++#define min
++#define max
++#include <controller/ble_ll_conn.h>
++#include <host/ble_att.h>
++#undef max
++#undef min
++#include <nrf_log.h>
++
++extern "C" struct ble_ll_conn_sm* ble_ll_conn_find_active_conn(uint16_t handle);
++
++using namespace Pinetime::Controllers;
++
++namespace {
++  // 7a1e000X-5b1d-4c6e-9f00-70696e657631
++  constexpr ble_uuid128_t MakeUuid(uint8_t x) {
++    return {.u = {.type = BLE_UUID_TYPE_128},
++            .value = {0x31, 0x76, 0x65, 0x6e, 0x69, 0x70, 0x00, 0x9f, 0x6e, 0x4c, 0x1d, 0x5b, x, 0x00, 0x1e, 0x7a}};
++  }
++
++  constexpr ble_uuid128_t serviceUuid = MakeUuid(1);
++  constexpr ble_uuid128_t dataUuid = MakeUuid(2);
++  constexpr ble_uuid128_t resultUuid = MakeUuid(3);
++
++  SpeedTestService::Stats stats;
++
++  uint32_t ToMs(uint32_t ticks) {
++    return static_cast<uint64_t>(ticks) * 1000 / configTICK_RATE_HZ;
++  }
++
++  int Callback(uint16_t connectionHandle, uint16_t attributeHandle, struct ble_gatt_access_ctxt* context, void* arg) {
++    return static_cast<SpeedTestService*>(arg)->OnAccess(connectionHandle, attributeHandle, context);
++  }
++}
++
++SpeedTestService::SpeedTestService()
++  : characteristics {
++      {.uuid = &dataUuid.u, .access_cb = Callback, .arg = this, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP, .val_handle = &dataHandle},
++      {.uuid = &resultUuid.u, .access_cb = Callback, .arg = this, .flags = BLE_GATT_CHR_F_READ, .val_handle = &resultHandle},
++      {0}},
++    services {{.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &serviceUuid.u, .characteristics = characteristics}, {0}} {
++}
++
++void SpeedTestService::Init() {
++  int res = ble_gatts_count_cfg(services);
++  ASSERT(res == 0);
++  res = ble_gatts_add_svcs(services);
++  ASSERT(res == 0);
++}
++
++SpeedTestService::Stats SpeedTestService::Snapshot() {
++  taskENTER_CRITICAL();
++  Stats copy = stats;
++  taskEXIT_CRITICAL();
++  return copy;
++}
++
++int SpeedTestService::OnAccess(uint16_t connectionHandle, uint16_t attributeHandle, ble_gatt_access_ctxt* context) {
++  if (attributeHandle == dataHandle && context->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
++    OnPacket(connectionHandle, context->om);
++    return 0;
++  }
++  if (attributeHandle == resultHandle && context->op == BLE_GATT_ACCESS_OP_READ_CHR) {
++    Stats copy = Snapshot();
++    copy.minFreeHeap = xPortGetMinimumEverFreeHeapSize();
++    return os_mbuf_append(context->om, &copy, sizeof(copy)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
++  }
++  return BLE_ATT_ERR_UNLIKELY;
++}
++
++void SpeedTestService::OnPacket(uint16_t connectionHandle, const os_mbuf* om) {
++  uint8_t header[4];
++  const uint16_t length = OS_MBUF_PKTLEN(om);
++  if (length < 8 || os_mbuf_copydata(om, 0, sizeof(header), header) != 0) {
++    return;
++  }
++  const uint32_t sequence =
++    static_cast<uint32_t>(header[0]) << 24 | static_cast<uint32_t>(header[1]) << 16 | static_cast<uint32_t>(header[2]) << 8 | header[3];
++  const uint32_t now = xTaskGetTickCount();
++
++  // Link details are looked up rarely so that they do not affect the measurement
++  Stats link;
++  const bool readLink = sequence == 0 || sequence % 256 == 64;
++  if (readLink) {
++    uint8_t txPhy = 0;
++    ble_gap_read_le_phy(connectionHandle, &txPhy, &link.rxPhy);
++    link.mtu = ble_att_mtu(connectionHandle);
++    struct ble_gap_conn_desc desc;
++    if (ble_gap_conn_find(connectionHandle, &desc) == 0) {
++      link.interval = desc.conn_itvl;
++    }
++    const auto* connection = ble_ll_conn_find_active_conn(connectionHandle);
++    link.maxRxOctets = connection != nullptr ? connection->eff_max_rx_octets : 0;
++  }
++
++  taskENTER_CRITICAL();
++  if (sequence == 0) { // a new run
++    stats = Stats {};
++#if MYNEWT_VAL(BLE_LL_CFG_FEAT_DATA_LEN_EXT) && MYNEWT_VAL(BLE_LL_CFG_FEAT_LE_2M_PHY)
++    stats.fastBuild = 1;
++#endif
++    nextSequence = 0;
++    startTick = lastTick = windowStart = now;
++    windowBytes = 0;
++  }
++  if (readLink) {
++    stats.rxPhy = link.rxPhy;
++    stats.maxRxOctets = link.maxRxOctets;
++    stats.mtu = link.mtu;
++    stats.interval = link.interval;
++  }
++
++  // Close every full second that has passed, including ones in which nothing arrived
++  while (now - windowStart >= configTICK_RATE_HZ) {
++    if (windowStart == startTick || windowBytes < stats.slowestSecond) {
++      stats.slowestSecond = windowBytes;
++    }
++    stats.lastSecond = windowBytes;
++    windowBytes = 0;
++    windowStart += configTICK_RATE_HZ;
++  }
++
++  if (sequence < nextSequence) {
++    stats.repeated++;
++  } else {
++    stats.lost += sequence - nextSequence;
++    nextSequence = sequence + 1;
++    stats.packets++;
++    stats.bytes += length;
++    windowBytes += length;
++  }
++  const uint32_t gap = ToMs(now - lastTick);
++  if (gap > stats.longestGapMs) {
++    stats.longestGapMs = gap;
++  }
++  lastTick = now;
++  stats.elapsedMs = ToMs(now - startTick);
++  taskEXIT_CRITICAL();
++}
+diff --git a/src/components/ble/SpeedTestService.h b/src/components/ble/SpeedTestService.h
+new file mode 100644
+index 0000000..69034f9
+--- /dev/null
++++ b/src/components/ble/SpeedTestService.h
+@@ -0,0 +1,55 @@
++#pragma once
++#include <cstdint>
++#define min // workaround: nimble's min/max macros conflict with libstdc++
++#define max
++#include <host/ble_gap.h>
++#undef max
++#undef min
++
++namespace Pinetime {
++  namespace Controllers {
++    // Receives numbered packets (big-endian u32 sequence, u32 sender ms, filler) and only counts them.
++    // The phone reads the result back from a second characteristic.
++    class SpeedTestService {
++    public:
++      struct __attribute__((packed)) Stats { // sent little-endian to the phone
++        uint8_t version = 1;
++        uint8_t fastBuild = 0;
++        uint8_t rxPhy = 0;       // 1 = 1M, 2 = 2M
++        uint8_t maxRxOctets = 0; // link-layer payload the watch accepts: 27 = no length extension
++        uint16_t mtu = 0;
++        uint16_t interval = 0; // connection interval, 1.25 ms units
++        uint32_t packets = 0;
++        uint32_t bytes = 0;
++        uint32_t lost = 0;
++        uint32_t repeated = 0;
++        uint32_t elapsedMs = 0;
++        uint32_t slowestSecond = 0; // bytes in the slowest full second
++        uint32_t lastSecond = 0;    // bytes in the latest full second
++        uint32_t longestGapMs = 0;
++        uint32_t minFreeHeap = 0;
++      };
++      static_assert(sizeof(Stats) == 44);
++
++      SpeedTestService();
++      void Init();
++      int OnAccess(uint16_t connectionHandle, uint16_t attributeHandle, ble_gatt_access_ctxt* context);
++
++      static Stats Snapshot(); // for the screen; updated by the Bluetooth task
++
++    private:
++      void OnPacket(uint16_t connectionHandle, const os_mbuf* om);
++
++      struct ble_gatt_chr_def characteristics[3];
++      struct ble_gatt_svc_def services[2];
++      uint16_t dataHandle = 0;
++      uint16_t resultHandle = 0;
++
++      uint32_t nextSequence = 0;
++      uint32_t startTick = 0;
++      uint32_t lastTick = 0;
++      uint32_t windowStart = 0;
++      uint32_t windowBytes = 0;
++    };
++  }
++}
+diff --git a/src/components/ble/ViewfinderService.cpp b/src/components/ble/ViewfinderService.cpp
+new file mode 100644
+index 0000000..d83e771
+--- /dev/null
++++ b/src/components/ble/ViewfinderService.cpp
+@@ -0,0 +1,330 @@
++#include "components/ble/ViewfinderService.h"
++#include "components/viewfinder/vfdecoder.h"
++#include <algorithm>
++#include <cstring>
++#include <task.h>
++#define min
++#define max
++#include <host/ble_gatt.h>
++#include <host/ble_hs.h>
++#include <host/ble_hs_mbuf.h>
++#undef max
++#undef min
++
++using namespace Pinetime::Controllers;
++
++// Plain C symbol so that a debugger or emulator can find it
++extern "C" {
++struct VfStats {
++  uint32_t open, consumed, shown, dropped, lost, overflow, timeouts, freeHeap, minFreeHeap, shutter;
++} volatile vfStats;
++}
++
++namespace {
++  // 7a1e001X-5b1d-4c6e-9f00-70696e657631
++  constexpr ble_uuid128_t MakeUuid(uint8_t x) {
++    return {.u = {.type = BLE_UUID_TYPE_128},
++            .value = {0x31, 0x76, 0x65, 0x6e, 0x69, 0x70, 0x00, 0x9f, 0x6e, 0x4c, 0x1d, 0x5b, x, 0x00, 0x1e, 0x7a}};
++  }
++
++  constexpr ble_uuid128_t serviceUuid = MakeUuid(0x11);
++  constexpr ble_uuid128_t dataUuid = MakeUuid(0x12);
++  constexpr ble_uuid128_t statusUuid = MakeUuid(0x13);
++
++  constexpr uint32_t RingSize = ViewfinderService::RingSize;
++  constexpr size_t HeaderSize = 4;
++  constexpr size_t FirstHeaderSize = 8;
++
++  SemaphoreHandle_t arrived = nullptr;
++  volatile uint16_t notifyHandle = 0;
++  volatile uint16_t notifyConnection = BLE_HS_CONN_HANDLE_NONE;
++
++  // Written by the Bluetooth task, read by the display task. Counters only ever grow.
++  uint8_t* ring = nullptr;
++  volatile uint32_t written = 0;
++  volatile uint32_t released = 0;
++  volatile uint32_t skipped = 0; // stream bytes that never went into the ring: position = written + skipped
++
++  // Bluetooth task only
++  uint32_t frameLength = 0;
++  uint32_t frameReceived = 0;
++  bool storing = false;
++  volatile bool needKey = true;
++  uint8_t nextSequence = 0;
++  bool sequenceKnown = false;
++
++  // Display task only
++  uint32_t frameLeft = 0;
++  uint32_t pieceSize = 0;
++
++  int Callback(uint16_t connectionHandle, uint16_t attributeHandle, struct ble_gatt_access_ctxt* context, void* arg) {
++    return static_cast<ViewfinderService*>(arg)->OnAccess(connectionHandle, attributeHandle, context);
++  }
++
++  void Put(const os_mbuf* om, uint32_t offset, uint32_t length) {
++    while (length > 0) {
++      const uint32_t at = written % RingSize;
++      const uint32_t n = std::min(length, RingSize - at);
++      if (om != nullptr) {
++        os_mbuf_copydata(om, offset, n, ring + at);
++      } else {
++        memset(ring + at, 0, n);
++      }
++      offset += n;
++      length -= n;
++      written = written + n;
++    }
++  }
++
++  // A frame with a hole is completed with zeros so that the reader never waits for bytes that will not come
++  void Pad(uint32_t upTo) {
++    if (storing && frameReceived < upTo) {
++      Put(nullptr, 0, upTo - frameReceived);
++      frameReceived = upTo;
++      needKey = true;
++    }
++  }
++
++  ViewfinderService::Status CurrentStatus() {
++    return {released + skipped, static_cast<uint16_t>(vfStats.shown), static_cast<uint16_t>(vfStats.dropped), vfStats.shutter};
++  }
++
++  void Report() {
++    const ViewfinderService::Status status = CurrentStatus();
++    vfStats.consumed = status.consumed;
++    if (notifyConnection != BLE_HS_CONN_HANDLE_NONE) {
++      os_mbuf* om = ble_hs_mbuf_from_flat(&status, sizeof(status));
++      if (om != nullptr) {
++        ble_gattc_notify_custom(notifyConnection, notifyHandle, om); // fails quietly once disconnected
++      }
++    }
++  }
++}
++
++ViewfinderService::ViewfinderService()
++  : characteristics {
++      {.uuid = &dataUuid.u, .access_cb = Callback, .arg = this, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP, .val_handle = &dataHandle},
++      {.uuid = &statusUuid.u,
++       .access_cb = Callback,
++       .arg = this,
++       .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
++       .val_handle = &statusHandle},
++      {0}},
++    services {{.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &serviceUuid.u, .characteristics = characteristics}, {0}} {
++}
++
++#ifdef VF_EMU_INJECT
++// Stand-in for the radio, which the emulator does not model. The emulator fills the mailbox and raises
++// SWI2; from here on a packet takes the normal path: mbuf pool, service, ring, app.
++extern "C" {
++struct VfInject {
++  uint32_t length;    // set by the emulator, cleared when the packet has been handled
++  uint32_t burnLoops; // CPU time charged for the radio stack, 5 cycles each
++  uint32_t noMbuf;
++  uint8_t data[248];
++} volatile vfInject;
++
++static SemaphoreHandle_t vfInjected;
++
++void SWI2_EGU2_IRQHandler(void) {
++  BaseType_t woken = pdFALSE;
++  xSemaphoreGiveFromISR(vfInjected, &woken);
++  portYIELD_FROM_ISR(woken);
++}
++}
++
++static void InjectTask(void* instance) {
++  while (true) {
++    xSemaphoreTake(vfInjected, portMAX_DELAY);
++    uint32_t loops = vfInject.burnLoops;
++    if (loops > 0) {
++      asm volatile("1: subs %0, #1\n bne 1b" : "+l"(loops) : : "cc");
++    }
++    os_mbuf* om = ble_hs_mbuf_from_flat(const_cast<const uint8_t*>(vfInject.data), vfInject.length);
++    if (om == nullptr) {
++      vfInject.noMbuf = vfInject.noMbuf + 1;
++    } else {
++      static_cast<ViewfinderService*>(instance)->OnPacket(om);
++      os_mbuf_free_chain(om);
++    }
++    vfInject.length = 0;
++  }
++}
++#endif
++
++void ViewfinderService::Init() {
++  arrived = xSemaphoreCreateBinary();
++  ASSERT(arrived != nullptr);
++  int res = ble_gatts_count_cfg(services);
++  ASSERT(res == 0);
++  res = ble_gatts_add_svcs(services);
++  ASSERT(res == 0);
++#ifdef VF_EMU_INJECT
++  vfInjected = xSemaphoreCreateBinary();
++  xTaskCreate(InjectTask, "inject", 250, this, configMAX_PRIORITIES - 2, nullptr);
++  NVIC_SetPriority(SWI2_EGU2_IRQn, 6);
++  NVIC_EnableIRQ(SWI2_EGU2_IRQn);
++#endif
++}
++
++int ViewfinderService::OnAccess(uint16_t connectionHandle, uint16_t attributeHandle, ble_gatt_access_ctxt* context) {
++  notifyConnection = connectionHandle;
++  notifyHandle = statusHandle;
++  if (attributeHandle == dataHandle && context->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
++    OnPacket(context->om);
++    return 0;
++  }
++  if (attributeHandle == statusHandle && context->op == BLE_GATT_ACCESS_OP_READ_CHR) {
++    const Status status = CurrentStatus();
++    return os_mbuf_append(context->om, &status, sizeof(status)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
++  }
++  return BLE_ATT_ERR_UNLIKELY;
++}
++
++void ViewfinderService::OnPacket(const os_mbuf* om) {
++  uint8_t header[FirstHeaderSize + 1];
++  const uint32_t length = OS_MBUF_PKTLEN(om);
++  if (length <= HeaderSize || os_mbuf_copydata(om, 0, HeaderSize, header) != 0) {
++    return;
++  }
++  const bool first = (header[1] & 1) != 0;
++  const uint32_t headerSize = first ? FirstHeaderSize : HeaderSize;
++  if (length <= headerSize || os_mbuf_copydata(om, 0, headerSize + 1, header) != 0) {
++    return;
++  }
++  const uint32_t value = header[2] | header[3] << 8;
++  bool report = false;
++
++  // The app frees the ring when it closes, so it must not be able to do that half way through this
++  vTaskSuspendAll();
++  if (sequenceKnown && header[0] != nextSequence) {
++    vfStats.lost = vfStats.lost + static_cast<uint8_t>(header[0] - nextSequence);
++    Pad(first ? frameLength : std::min(value, frameLength));
++    needKey = true;
++  }
++  nextSequence = header[0] + 1;
++  sequenceKnown = true;
++
++  if (first) {
++    const uint32_t position = header[4] | header[5] << 8 | header[6] << 16 | static_cast<uint32_t>(header[7]) << 24;
++    const bool key = (header[FirstHeaderSize] & 0x80) != 0;
++    const bool fits = value + 2 <= RingSize - (written - released);
++    if (ring != nullptr && !fits) {
++      vfStats.overflow = vfStats.overflow + 1;
++    }
++    storing = ring != nullptr && value > 0 && fits && (key || !needKey);
++    skipped = position - written; // whatever was lost before this frame is accounted for here
++    frameLength = value;
++    frameReceived = 0;
++    if (storing) {
++      needKey = false;
++      ring[written % RingSize] = value;
++      written = written + 1;
++      ring[written % RingSize] = value >> 8;
++      written = written + 1;
++    } else {
++      needKey = true;
++      skipped = skipped + value + 2;
++      if (ring != nullptr) {
++        vfStats.dropped = vfStats.dropped + 1;
++      }
++      report = true;
++    }
++  }
++  if (storing) {
++    const uint32_t n = std::min(length - headerSize, frameLength - frameReceived);
++    Put(om, headerSize, n);
++    frameReceived += n;
++  }
++  xTaskResumeAll();
++  xSemaphoreGive(arrived);
++  if (report) {
++    Report();
++  }
++}
++
++bool ViewfinderService::Open(uint8_t* buffer) {
++  if (buffer == nullptr || arrived == nullptr) {
++    return false;
++  }
++  vTaskSuspendAll();
++  written = released;
++  frameLength = frameReceived = 0;
++  storing = false;
++  needKey = true;
++  sequenceKnown = false;
++  frameLeft = pieceSize = 0;
++  ring = buffer;
++  xTaskResumeAll();
++  vfStats.open = 1;
++  return true;
++}
++
++void ViewfinderService::Close() {
++  vTaskSuspendAll();
++  skipped = skipped + (written - released) + (storing ? frameLength - frameReceived : 0);
++  released = written;
++  storing = false;
++  ring = nullptr;
++  xTaskResumeAll();
++  vfStats.open = 0;
++}
++
++bool ViewfinderService::BeginFrame() {
++  if (written - released < 2) {
++    return false;
++  }
++  const uint32_t at = released;
++  frameLeft = ring[at % RingSize] | ring[(at + 1) % RingSize] << 8;
++  released = at + 2;
++  pieceSize = 0;
++  return true;
++}
++
++extern "C" int vf_refill(const uint8_t** in, const uint8_t** end) {
++  released = released + pieceSize; // the previous piece has been used
++  frameLeft -= pieceSize;
++  pieceSize = 0;
++  if (frameLeft == 0) {
++    return 0;
++  }
++  while (written == released) {
++    if (xSemaphoreTake(arrived, pdMS_TO_TICKS(500)) != pdTRUE && written == released) {
++      // The phone went away in the middle of a frame
++      vTaskSuspendAll();
++      if (written == released) {
++        skipped = skipped + (frameLength - frameReceived);
++        storing = false;
++        needKey = true;
++        frameLeft = 0;
++        vfStats.timeouts = vfStats.timeouts + 1;
++      }
++      xTaskResumeAll();
++      if (frameLeft == 0) {
++        return 0;
++      }
++    }
++  }
++  const uint32_t at = released % RingSize;
++  pieceSize = std::min({static_cast<uint32_t>(written - released), RingSize - at, frameLeft});
++  *in = ring + at;
++  *end = ring + at + pieceSize;
++  return 1;
++}
++
++void ViewfinderService::Shutter() {
++  vfStats.shutter = vfStats.shutter + 1;
++  Report();
++}
++
++void ViewfinderService::EndFrame() {
++  // The decoder can finish without reading the last bytes; they still have to be taken out of the ring
++  const uint8_t* in;
++  const uint8_t* end;
++  while (vf_refill(&in, &end) != 0) {
++  }
++  vfStats.freeHeap = xPortGetFreeHeapSize();
++  vfStats.minFreeHeap = xPortGetMinimumEverFreeHeapSize();
++  vfStats.shown = vfStats.shown + 1;
++  Report();
++}
+diff --git a/src/components/ble/ViewfinderService.h b/src/components/ble/ViewfinderService.h
+new file mode 100644
+index 0000000..25299bc
+--- /dev/null
++++ b/src/components/ble/ViewfinderService.h
+@@ -0,0 +1,53 @@
++#pragma once
++#include <cstdint>
++#include <FreeRTOS.h>
++#include <semphr.h>
++#define min // workaround: nimble's min/max macros conflict with libstdc++
++#define max
++#include <host/ble_gap.h>
++#undef max
++#undef min
++
++namespace Pinetime {
++  namespace Controllers {
++    // Receives the camera stream from the phone and hands it to the Viewfinder app.
++    //
++    // Data characteristic (write without response), little-endian:
++    //   u8 sequence, u8 flags (bit 0 = first packet of a frame), u16 frame length (first) or byte offset (others),
++    //   first packet only: u32 stream position of the frame, then frame bytes.
++    // A frame takes up its length + 2 bytes of the stream, so its position is the sum of (length + 2) before it.
++    // Status characteristic (read, notify after every frame and shutter tap): Status below.
++    // The phone keeps  end of the stream - Status::consumed <= RingSize. If no status arrives for 500 ms it may send
++    // a key frame anyway. It sends a key frame whenever Status::dropped changes.
++    class ViewfinderService {
++    public:
++      static constexpr uint32_t RingSize = 6144;
++
++      struct Status {
++        uint32_t consumed = 0;
++        uint16_t shown = 0;
++        uint16_t dropped = 0; // damaged, or skipped while waiting for a key frame
++        uint32_t shutter = 0; // times the shutter button was tapped; the phone takes a photo when it goes up
++      };
++      static_assert(sizeof(Status) == 12);
++
++      ViewfinderService();
++      void Init();
++      int OnAccess(uint16_t connectionHandle, uint16_t attributeHandle, ble_gatt_access_ctxt* context);
++      void OnPacket(const os_mbuf* om);
++
++      // Used by the app, from the display task
++      static bool Open(uint8_t* ring); // RingSize bytes
++      static void Close();
++      static bool BeginFrame(); // true if a frame has started to arrive
++      static void EndFrame();
++      static void Shutter(); // ask the phone to take a photo
++
++    private:
++      struct ble_gatt_chr_def characteristics[3];
++      struct ble_gatt_svc_def services[2];
++      uint16_t dataHandle = 0;
++      uint16_t statusHandle = 0;
++    };
++  }
++}
+diff --git a/src/components/viewfinder/vfdecoder.c b/src/components/viewfinder/vfdecoder.c
+new file mode 100644
+index 0000000..70e6769
+--- /dev/null
++++ b/src/components/viewfinder/vfdecoder.c
+@@ -0,0 +1,182 @@
++/* Grey video decoder for the viewfinder stream, VF_WIDTH x VF_HEIGHT, intra only.
++ * Taken from cpu_test/vfcodec.c (see there for the encoder); the only change is that bytes come from
++ * vf_refill() so that decoding can start before the whole frame has arrived. */
++// Without the second option GCC turns the small clearing loop into a call to the slow library memset
++#pragma GCC optimize("O2", "no-tree-loop-distribute-patterns")
++#pragma GCC diagnostic ignored "-Wmisleading-indentation"
++#pragma GCC diagnostic ignored "-Wunused-function"
++#include "components/viewfinder/vfdecoder.h"
++#define INTER 0
++#define MAXW VF_WIDTH
++#define MAXH VF_HEIGHT
++typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef int16_t i16;
++#define R 16                       /* motion range, whole pixels */
++#ifndef MAXW
++#define MAXW 136
++#define MAXH 240
++#define INTER 1
++#endif
++/* Inter: one ring of H+R+9 lines holds both old and new frame, not two full frames.
++ * Intra only: a 16-line ring is enough. */
++#define RINGMAX (INTER ? MAXH + R + 9 : 16)
++#define NCTX 96
++enum { C_SKIP=0, C_INTER=3, C_MODE=4, C_CBF=8, C_SIG=12, C_LAST=36, C_GT=44, C_MV=60 };
++
++typedef struct {
++  int w, h, inter, ring, base, oldbase, key, q;
++  u32 range, code; const u8 *in, *end;
++  u16 ctx[NCTX];
++  u8 acbf[MAXW/8+1], lcbf;
++  int pmx, pmy;
++  u8 buf[MAXW * RINGMAX];
++} S;
++
++/* tables are kept in RAM, where reads have no wait states */
++static u8 zz[64]={0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
++ 35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63};
++static u8 bucket[64]={0,1,1,2,2,2,3,3,3,3,4,4,4,4,4,5,5,5,5,5,5,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,
++ 7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7};
++static inline int clip8(int v){ return (unsigned)v>255 ? (v<0?0:255) : v; }
++static inline int clampi(int v,int a,int b){ return v<a?a:v>b?b:v; }
++static inline u8 *line(S*s,int base,int y){ int l=base+y; if(l>=s->ring) l-=s->ring; return s->buf+l*s->w; }
++static inline u8 *cur(S*s,int y){ return s->inter ? line(s,s->base,y) : s->buf+(y&15)*s->w; }
++
++/* ctx = 12-bit probability of 0 <<4 | count; adapts fast at first, then slowly */
++static inline void adapt(u16*c,int bit){
++  int n=*c&15, p=*c>>4, r=n<4?n+1:5;
++  if(bit) p-=p>>r; else p+=(4096-p)>>r;
++  p=clampi(p,32,4064); if(n<4)n++;
++  *c=p<<4|n;
++}
++/* next byte of the frame; fetches the next piece of the ring when this one is used up */
++static inline u8 nextbyte(S*s){ if(s->in==s->end && !vf_refill(&s->in,&s->end)) return 0; return *s->in++; }
++static inline int dbit(S*s,int ci){
++  u16*c=&s->ctx[ci]; u32 b=(s->range>>12)*(*c>>4); int bit;
++  if(s->code<b){ s->range=b; bit=0; } else { s->code-=b; s->range-=b; bit=1; }
++  adapt(c,bit);
++  while(s->range<(1u<<24)){ s->range<<=8; s->code=s->code<<8|nextbyte(s); }
++  return bit;
++}
++static inline int dbyp(S*s){
++  s->range>>=1; int b=s->code>=s->range; if(b) s->code-=s->range;
++  while(s->range<(1u<<24)){ s->range<<=8; s->code=s->code<<8|nextbyte(s); }
++  return b;
++}
++static int dmag(S*s,int ci,int nctx){          /* unary with contexts, then exp-golomb */
++  int v=0; while(v<14 && dbit(s,ci+(v<nctx?v:nctx-1))) v++;
++  if(v==14){ int k=0; while(k<12&&dbyp(s))k++; int x=0; for(int i=0;i<k;i++)x=x<<1|dbyp(s); v+=(1<<k)-1+x; }
++  return v;
++}
++static int dmv(S*s,int ci){ int m=dmag(s,ci,8); return m&&dbyp(s)?-m:m; }
++
++/* ---- shared reconstruction ---- */
++static void idct1(int*o,int s0,int s1,int s2,int s3,int s4,int s5,int s6,int s7,int rnd,int sh,int st){
++  int e0=64*(s0+s4), e1=64*(s0-s4), e2=83*s2+36*s6, e3=36*s2-83*s6;
++  int a=e0+e2,b=e1+e3,c=e1-e3,d=e0-e2;
++  int o0=89*s1+75*s3+50*s5+18*s7, o1=75*s1-18*s3-89*s5-50*s7;
++  int o2=50*s1-89*s3+18*s5+75*s7, o3=18*s1-50*s3+75*s5-89*s7;
++  a+=rnd;b+=rnd;c+=rnd;d+=rnd;
++  o[0]=(a+o0)>>sh;o[7*st]=(a-o0)>>sh;o[st]=(b+o1)>>sh;o[6*st]=(b-o1)>>sh;
++  o[2*st]=(c+o2)>>sh;o[5*st]=(c-o2)>>sh;o[3*st]=(d+o3)>>sh;o[4*st]=(d-o3)>>sh;
++}
++/* k = dequantised coefficients, orthonormal scale x4 */
++static void add_residual(S*s,int x,int y,const i16*k,int last){
++  int t[64],r[8];
++  if(last==0){ int d=(k[0]+16)>>5; if(!d)return;
++    for(int j=0;j<8;j++){u8*p=cur(s,y+j)+x; for(int i=0;i<8;i++)p[i]=clip8(p[i]+d);} return; }
++  for(int c=0;c<8;c++){ const i16*q=k+c;
++    if(!(q[8]|q[16]|q[24]|q[32]|q[40]|q[48]|q[56])){ int v=(64*q[0]+64)>>7; for(int j=0;j<8;j++)t[j*8+c]=v; }
++    else idct1(t+c,q[0],q[8],q[16],q[24],q[32],q[40],q[48],q[56],64,7,8); }
++  for(int j=0;j<8;j++){ int*q=t+j*8; u8*p=cur(s,y+j)+x;
++    idct1(r,q[0],q[1],q[2],q[3],q[4],q[5],q[6],q[7],512,10,1);
++    for(int i=0;i<8;i++)p[i]=clip8(p[i]+r[i]); }
++}
++static void pred_intra(S*s,int x,int y,int m){
++  u8 L[8]; u8 *up = y? cur(s,y-1)+x : 0; int tl;
++  for(int j=0;j<8;j++) L[j]= x? cur(s,y+j)[x-1] : 128;
++  if(!up && m!=2) m= m==0?0:(x?2:0);
++  tl = (up&&x)?up[-1]:128;
++  if(m==0){ int a=0,n=0; if(up){for(int i=0;i<8;i++)a+=up[i];n+=8;} if(x){for(int i=0;i<8;i++)a+=L[i];n+=8;}
++    a = n==16?(a+8)>>4 : n==8?(a+4)>>3 : 128;
++    for(int j=0;j<8;j++){u8*p=cur(s,y+j)+x;for(int i=0;i<8;i++)p[i]=a;} }
++  else for(int j=0;j<8;j++){ u8*p=cur(s,y+j)+x; int d=L[j]-tl;
++    if(m==1) for(int i=0;i<8;i++)p[i]=up[i];
++    else if(m==2) for(int i=0;i<8;i++)p[i]=L[j];
++    else for(int i=0;i<8;i++)p[i]=clip8(up[i]+d); }
++}
++/* mx,my in half pixels */
++static void fetch(S*s,int x,int y,int mx,int my,u8*o){
++  int px=x+(mx>>1), py=y+(my>>1), fx=mx&1, fy=my&1; u8 e[2][9]; 
++  int inside = px>=0 && px+9<=s->w;
++  const u8 *a=0,*b;
++  for(int j=0;j<8+fy;j++){
++    const u8*l=line(s,s->oldbase,clampi(py+j,0,s->h-1));
++    if(inside) b=l+px; else { u8*t=e[j&1]; for(int i=0;i<9;i++)t[i]=l[clampi(px+i,0,s->w-1)]; b=t; }
++    if(!fy){ if(!fx) for(int i=0;i<8;i++)o[i]=b[i]; else for(int i=0;i<8;i++)o[i]=(b[i]+b[i+1]+1)>>1; o+=8; }
++    else if(j){ if(!fx) for(int i=0;i<8;i++)o[i]=(a[i]+b[i]+1)>>1;
++      else for(int i=0;i<8;i++)o[i]=(a[i]+a[i+1]+b[i]+b[i+1]+2)>>2; o+=8; }
++    a=b;
++  }
++}
++static void pred_inter(S*s,int x,int y,int mx,int my){
++  u8 t[64]; fetch(s,x,y,mx,my,t);
++  for(int j=0;j<8;j++){u8*p=cur(s,y+j)+x;for(int i=0;i<8;i++)p[i]=t[j*8+i];}
++}
++static void begin(S*s,int key,int q){
++  s->key=key; s->q=q; s->lcbf=0;
++  if(key) for(int i=0;i<NCTX;i++) s->ctx[i]=2048<<4;
++  for(int i=0;i<=MAXW/8;i++) s->acbf[i]=0;
++  s->oldbase=s->base;
++  if(s->inter){ s->base-=R+9; if(s->base<0) s->base+=s->ring; }
++}
++static void vf_init(S*s,int w,int h,int inter){
++  s->w=w;s->h=h;s->inter=inter;s->ring=inter?h+R+9:16;s->base=0;
++}
++
++/* ---- decoder: calls row() after every 8 finished lines ---- */
++typedef void (*rowfn)(S*,int y);
++static void vf_decode(S*s,rowfn row){
++  s->in=s->end=0; int first=nextbyte(s); begin(s,first>>7,(first&127)*2);
++  s->range=0xffffffff; s->code=0;
++  for(int i=0;i<4;i++) s->code=s->code<<8|nextbyte(s);
++  for(int y=0;y<s->h;y+=8){ s->pmx=s->pmy=0; s->lcbf=0;
++    for(int x=0;x<s->w;x+=8){ int cbf=0,b=x>>3;
++      int isP=!s->key&&s->inter, nb=s->lcbf+s->acbf[b];
++      if(isP && dbit(s,C_SKIP+nb)) pred_inter(s,x,y,s->pmx,s->pmy);
++      else {
++        if(isP && dbit(s,C_INTER)){ s->pmx+=dmv(s,C_MV); s->pmy+=dmv(s,C_MV+8); pred_inter(s,x,y,s->pmx,s->pmy); }
++        else { int m=dbit(s,C_MODE); m=m<<1|dbit(s,C_MODE+1+m); pred_intra(s,x,y,m); }
++        cbf=dbit(s,C_CBF+nb);
++      }
++      if(cbf){ i16 k[64]; for(int i=0;i<32;i++)((u32*)(void*)__builtin_assume_aligned(k,2))[i]=0;
++        int i=0,p1=0,p2=0,last=0,g=0;
++        for(;i<64;i++){
++          int sig = dbit(s,C_SIG+bucket[i]*3+p1+p2); p2=p1;p1=sig;
++          if(sig){ int v=1+dmag(s,C_GT+g*8,8); if(v>1)g=1; last=i;
++            k[zz[i]]=clampi((dbyp(s)?-v:v)*s->q,-32768,32767);
++            if(i<63 && dbit(s,C_LAST+bucket[i])) break; }
++        }
++        add_residual(s,x,y,k,last);
++      }
++      s->lcbf=s->acbf[b]=cbf;
++    }
++    if(row) row(s,y);
++  }
++}
++
++
++/* ---- grey to big-endian RGB565, 8 lines at a time ---- */
++struct vf_decoder { S s; u16 lut[256]; u16* out[2]; int which; vf_draw_fn draw; void* arg; };
++static struct vf_decoder* active;
++static void row(S*s,int y){
++  struct vf_decoder* d=active; u16*o=d->out[d->which]; const u16*lut=d->lut;
++  for(int j=0;j<8;j++){ const u8*p=cur(s,y+j); for(int i=0;i<MAXW;i++)*o++=lut[p[i]]; }
++  d->draw(d->arg,y,(const u8*)d->out[d->which]); d->which^=1;
++}
++unsigned vf_decoder_size(void){ return sizeof(struct vf_decoder); }
++void vf_decoder_init(struct vf_decoder*d,uint8_t*stripe0,uint8_t*stripe1,vf_draw_fn draw,void*arg){
++  for(int i=0;i<256;i++){ u16 v=(i>>3)<<11|(i>>2)<<5|i>>3; d->lut[i]=v>>8|v<<8; }
++  d->out[0]=(u16*)stripe0; d->out[1]=(u16*)stripe1; d->which=0; d->draw=draw; d->arg=arg;
++  vf_init(&d->s,MAXW,MAXH,0);
++}
++void vf_decoder_frame(struct vf_decoder*d){ active=d; vf_decode(&d->s,row); }
+diff --git a/src/components/viewfinder/vfdecoder.h b/src/components/viewfinder/vfdecoder.h
+new file mode 100644
+index 0000000..a3f90b4
+--- /dev/null
++++ b/src/components/viewfinder/vfdecoder.h
+@@ -0,0 +1,22 @@
++#pragma once
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define VF_WIDTH 176 /* 3:4 photos are 180 wide; the codec needs a multiple of 8 */
++#define VF_HEIGHT 240
++#define VF_STRIPE_BYTES (VF_WIDTH * 8 * 2)
++
++struct vf_decoder;
++/* Called for every 8 finished lines. The pixels stay valid until the call after next. */
++typedef void (*vf_draw_fn)(void* arg, int y, const uint8_t* pixels);
++
++unsigned vf_decoder_size(void); /* bytes to allocate; the two stripe buffers are separate because free memory is in pieces */
++void vf_decoder_init(struct vf_decoder* d, uint8_t* stripe0, uint8_t* stripe1, vf_draw_fn draw, void* arg);
++void vf_decoder_frame(struct vf_decoder* d);
++
++/* Supplied by the receiver: next piece of the current frame, or 0 at its end */
++int vf_refill(const uint8_t** in, const uint8_t** end);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/displayapp/LittleVgl.cpp b/src/displayapp/LittleVgl.cpp
+index f9791c3..85f1145 100644
+--- a/src/displayapp/LittleVgl.cpp
++++ b/src/displayapp/LittleVgl.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include "displayapp/LittleVgl.h"
+ #include "displayapp/InfiniTimeTheme.h"
+ 
+@@ -85,7 +86,7 @@ void LittleVgl::Init() {
+ }
+ 
+ void LittleVgl::InitDisplay() {
+-  lv_disp_buf_init(&disp_buf_2, buf2_1, buf2_2, LV_HOR_RES_MAX * 4); /*Initialize the display buffer*/
++  lv_disp_buf_init(&disp_buf_2, buf2, buf2 + LV_HOR_RES_MAX * 4, LV_HOR_RES_MAX * 4); /*Initialize the display buffer*/
+   lv_disp_drv_init(&disp_drv);                                       /*Basic initialization*/
+ 
+   /*Set up the functions to access to your display*/
+@@ -278,3 +279,17 @@ bool LittleVgl::GetTouchPadInfo(lv_indev_data_t* ptr) {
+   }
+   return false;
+ }
++
++void LittleVgl::DrawDirect(uint16_t x, uint16_t y, uint16_t width, uint16_t height, const uint8_t* pixels) {
++  // LVGL's scrolling moves the visible part of the display's memory
++  const uint16_t top = (y + writeOffset) % totalNbLines;
++  const uint16_t first = std::min<uint16_t>(height, totalNbLines - top);
++  lcd.DrawBuffer(x, top, width, first, pixels, width * first * 2);
++  if (first < height) {
++    lcd.DrawBuffer(x, 0, width, height - first, pixels + width * first * 2, width * (height - first) * 2);
++  }
++}
++
++void LittleVgl::WaitForDisplay() {
++  lcd.VerticalScrollStartAddress(scrollOffset); // any command waits for the transfer before it
++}
+diff --git a/src/displayapp/LittleVgl.h b/src/displayapp/LittleVgl.h
+index e19c9b5..3e130ab 100644
+--- a/src/displayapp/LittleVgl.h
++++ b/src/displayapp/LittleVgl.h
+@@ -28,6 +28,16 @@ namespace Pinetime {
+       void CancelTap();
+       void ClearTouchState();
+       bool IsScrolling();
++      // Draws past LVGL, in screen coordinates. The pixels must stay valid until the next call returns.
++      // LVGL's own drawing memory, for an app that draws with DrawDirect. Call WaitForDisplay before writing to it, and
++      // do not let LVGL draw while the display may still be reading it.
++      static constexpr size_t DrawMemorySize = LV_HOR_RES_MAX * 4 * 2 * sizeof(lv_color_t);
++      uint8_t* DrawMemory() {
++        return reinterpret_cast<uint8_t*>(buf2);
++      }
++
++      void DrawDirect(uint16_t x, uint16_t y, uint16_t width, uint16_t height, const uint8_t* pixels);
++      void WaitForDisplay();
+ 
+       bool GetFullRefresh() {
+         bool returnValue = fullRefresh;
+@@ -46,8 +56,7 @@ namespace Pinetime {
+       Pinetime::Controllers::FS& filesystem;
+ 
+       lv_disp_buf_t disp_buf_2;
+-      lv_color_t buf2_1[LV_HOR_RES_MAX * 4];
+-      lv_color_t buf2_2[LV_HOR_RES_MAX * 4];
++      lv_color_t buf2[LV_HOR_RES_MAX * 4 * 2]; // two halves
+ 
+       lv_disp_drv_t disp_drv;
+ 
+diff --git a/src/displayapp/UserApps.h b/src/displayapp/UserApps.h
+index 25926ed..ccf84f7 100644
+--- a/src/displayapp/UserApps.h
++++ b/src/displayapp/UserApps.h
+@@ -4,6 +4,8 @@
+ 
+ #include "displayapp/screens/Alarm.h"
+ #include "displayapp/screens/Dice.h"
++#include "displayapp/screens/SpeedTest.h"
++#include "displayapp/screens/Viewfinder.h"
+ #include "displayapp/screens/Timer.h"
+ #include "displayapp/screens/Twos.h"
+ #include "displayapp/screens/Tile.h"
+diff --git a/src/displayapp/apps/Apps.h.in b/src/displayapp/apps/Apps.h.in
+index d440b59..a7bc7a1 100644
+--- a/src/displayapp/apps/Apps.h.in
++++ b/src/displayapp/apps/Apps.h.in
+@@ -29,6 +29,8 @@ namespace Pinetime {
+       Calculator,
+       Steps,
+       Dice,
++      SpeedTest,
++      Viewfinder,
+       Weather,
+       PassKey,
+       QuickSettings,
+diff --git a/src/displayapp/apps/CMakeLists.txt b/src/displayapp/apps/CMakeLists.txt
+index 93196ed..8126693 100644
+--- a/src/displayapp/apps/CMakeLists.txt
++++ b/src/displayapp/apps/CMakeLists.txt
+@@ -1,7 +1,8 @@
+ if(DEFINED ENABLE_USERAPPS)
+     set(USERAPP_TYPES ${ENABLE_USERAPPS} CACHE STRING "List of user apps to build into the firmware")
+ else ()
+-    set(DEFAULT_USER_APP_TYPES "Apps::StopWatch")
++    set(DEFAULT_USER_APP_TYPES "Apps::Viewfinder, Apps::SpeedTest")
++    set(DEFAULT_USER_APP_TYPES "${DEFAULT_USER_APP_TYPES}, Apps::StopWatch")
+     set(DEFAULT_USER_APP_TYPES "${DEFAULT_USER_APP_TYPES}, Apps::Alarm")
+     set(DEFAULT_USER_APP_TYPES "${DEFAULT_USER_APP_TYPES}, Apps::Timer")
+     set(DEFAULT_USER_APP_TYPES "${DEFAULT_USER_APP_TYPES}, Apps::Steps")
+diff --git a/src/displayapp/screens/SpeedTest.cpp b/src/displayapp/screens/SpeedTest.cpp
+new file mode 100644
+index 0000000..b704b97
+--- /dev/null
++++ b/src/displayapp/screens/SpeedTest.cpp
+@@ -0,0 +1,43 @@
++#include "displayapp/screens/SpeedTest.h"
++#include "components/ble/SpeedTestService.h"
++
++using namespace Pinetime::Applications::Screens;
++
++SpeedTest::SpeedTest(System::SystemTask& systemTask) : wakeLock(systemTask) {
++  speed = lv_label_create(lv_scr_act(), nullptr);
++  lv_obj_set_style_local_text_font(speed, LV_LABEL_PART_MAIN, LV_STATE_DEFAULT, &jetbrains_mono_42);
++  details = lv_label_create(lv_scr_act(), nullptr);
++  lv_obj_set_pos(details, 0, 75);
++  wakeLock.Lock();
++  refreshTask = lv_task_create(RefreshTaskCallback, 1000, LV_TASK_PRIO_MID, this);
++  Refresh();
++}
++
++SpeedTest::~SpeedTest() {
++  lv_task_del(refreshTask);
++  lv_obj_clean(lv_scr_act());
++}
++
++void SpeedTest::Refresh() {
++  const auto s = Controllers::SpeedTestService::Snapshot();
++  // KB = 1000 bytes; bytes per ms is the same number
++  const unsigned long now = s.lastSecond / 100;
++  const unsigned long average = s.elapsedMs > 0 ? static_cast<unsigned long>(static_cast<uint64_t>(s.bytes) * 10 / s.elapsedMs) : 0;
++  lv_label_set_text_fmt(speed, "%lu.%lu", now / 10, now % 10);
++  lv_obj_align(speed, lv_scr_act(), LV_ALIGN_IN_TOP_MID, 0, 15);
++  lv_label_set_text_fmt(details,
++                        "KB/s   avg %lu.%lu\n"
++                        "slowest %lu.%lu\n"
++                        "lost %lu  time %lus\n"
++                        "PHY %uM  len %u\n"
++                        "%s radio",
++                        average / 10,
++                        average % 10,
++                        static_cast<unsigned long>(s.slowestSecond / 1000),
++                        static_cast<unsigned long>(s.slowestSecond / 100 % 10),
++                        static_cast<unsigned long>(s.lost),
++                        static_cast<unsigned long>(s.elapsedMs / 1000),
++                        s.rxPhy,
++                        s.maxRxOctets,
++                        MYNEWT_VAL_BLE_LL_CFG_FEAT_DATA_LEN_EXT ? "fast" : "stock");
++}
+diff --git a/src/displayapp/screens/SpeedTest.h b/src/displayapp/screens/SpeedTest.h
+new file mode 100644
+index 0000000..534efdc
+--- /dev/null
++++ b/src/displayapp/screens/SpeedTest.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include "displayapp/apps/Apps.h"
++#include "displayapp/screens/Screen.h"
++#include "displayapp/Controllers.h"
++#include "systemtask/SystemTask.h"
++#include "systemtask/WakeLock.h"
++#include "Symbols.h"
++
++namespace Pinetime {
++  namespace Applications {
++    namespace Screens {
++      class SpeedTest : public Screen {
++      public:
++        explicit SpeedTest(System::SystemTask& systemTask);
++        ~SpeedTest() override;
++        void Refresh() override;
++
++      private:
++        lv_obj_t* speed;
++        lv_obj_t* details;
++        lv_task_t* refreshTask;
++        System::WakeLock wakeLock;
++      };
++    }
++
++    template <>
++    struct AppTraits<Apps::SpeedTest> {
++      static constexpr Apps app = Apps::SpeedTest;
++      static constexpr const char* icon = Screens::Symbols::stopWatch;
++
++      static Screens::Screen* Create(AppControllers& controllers) {
++        return new Screens::SpeedTest(*controllers.systemTask);
++      };
++
++      static bool IsAvailable(Pinetime::Controllers::FS& /*filesystem*/) {
++        return true;
++      };
++    };
++  }
++}
+diff --git a/src/displayapp/screens/Viewfinder.cpp b/src/displayapp/screens/Viewfinder.cpp
+new file mode 100644
+index 0000000..7b32698
+--- /dev/null
++++ b/src/displayapp/screens/Viewfinder.cpp
+@@ -0,0 +1,116 @@
++#include "displayapp/screens/Viewfinder.h"
++#include "components/ble/ViewfinderService.h"
++#include "components/viewfinder/vfdecoder.h"
++#include "displayapp/InfiniTimeTheme.h"
++
++using namespace Pinetime::Applications::Screens;
++using Pinetime::Controllers::ViewfinderService;
++
++namespace {
++  constexpr uint16_t left = (LV_HOR_RES_MAX - VF_WIDTH) / 2;
++  // The shutter button is in the black strip right of the picture, so the two never draw over each other.
++  // The strip is narrow for a finger, so taps on the picture next to it count too.
++  constexpr uint16_t buttonSize = 26;
++  constexpr uint16_t touchWidth = 64;
++  constexpr uint16_t touchHeight = 120;
++
++  void Draw(void* lvgl, int y, const uint8_t* pixels) {
++    static_cast<Pinetime::Components::LittleVgl*>(lvgl)->DrawDirect(left, y, VF_WIDTH, 8, pixels);
++  }
++}
++
++Viewfinder::Viewfinder(System::SystemTask& systemTask, Components::LittleVgl& lvgl)
++  : lvgl {lvgl}, wakeLock(systemTask) {
++  ring = static_cast<uint8_t*>(pvPortMalloc(ViewfinderService::RingSize));
++  decoder = static_cast<vf_decoder*>(pvPortMalloc(vf_decoder_size()));
++  stripe = static_cast<uint8_t*>(pvPortMalloc(VF_STRIPE_BYTES));
++  static_assert(Components::LittleVgl::DrawMemorySize >= VF_STRIPE_BYTES);
++  ready = ring != nullptr && decoder != nullptr && stripe != nullptr;
++  if (ready) {
++    vf_decoder_init(decoder, stripe, lvgl.DrawMemory(), Draw, &lvgl);
++    ViewfinderService::Open(ring);
++    button = lv_obj_create(lv_scr_act(), nullptr);
++    lv_obj_set_size(button, buttonSize, buttonSize);
++    lv_obj_align(button, lv_scr_act(), LV_ALIGN_IN_RIGHT_MID, -(left - buttonSize) / 2, 0);
++    lv_obj_set_style_local_radius(button, LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, LV_RADIUS_CIRCLE);
++    lv_obj_set_style_local_border_width(button, LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, 0);
++    lv_obj_set_style_local_bg_color(button, LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, LV_COLOR_WHITE);
++    ShowMessage("Waiting for\nphone camera");
++  } else {
++    ShowMessage("Not enough\nmemory");
++  }
++  wakeLock.Lock();
++  refreshTask = lv_task_create(RefreshTaskCallback, 2, LV_TASK_PRIO_MID, this);
++}
++
++Viewfinder::~Viewfinder() {
++  lv_task_del(refreshTask);
++  ViewfinderService::Close();
++  lvgl.WaitForDisplay(); // it may still be reading the last stripe
++  vPortFree(stripe);
++  vPortFree(decoder);
++  vPortFree(ring);
++  lv_obj_clean(lv_scr_act());
++}
++
++void Viewfinder::ShowMessage(const char* text) {
++  message = lv_label_create(lv_scr_act(), nullptr);
++  lv_label_set_align(message, LV_LABEL_ALIGN_CENTER);
++  lv_label_set_text_static(message, text);
++  lv_obj_align(message, lv_scr_act(), LV_ALIGN_CENTER, 0, 0);
++  lv_obj_invalidate(lv_scr_act());
++}
++
++void Viewfinder::ColorButton(lv_color_t color) {
++  lvgl.WaitForDisplay(); // the last stripe may still be on its way from LVGL's drawing memory
++  lv_obj_set_style_local_bg_color(button, LV_OBJ_PART_MAIN, LV_STATE_DEFAULT, color);
++  lv_refr_now(nullptr);
++}
++
++bool Viewfinder::OnTouchEvent(TouchEvents event) {
++  // Without a picture there is no camera to take a photo with
++  if (event != TouchEvents::Tap || !ready || message != nullptr || lvgl.IsScrolling()) {
++    return false;
++  }
++  lv_indev_data_t touch;
++  lvgl.GetTouchPadInfo(&touch);
++  if (touch.point.x < LV_HOR_RES_MAX - touchWidth || touch.point.y < (LV_VER_RES_MAX - touchHeight) / 2 ||
++      touch.point.y >= (LV_VER_RES_MAX + touchHeight) / 2) {
++    return false;
++  }
++  ViewfinderService::Shutter();
++  ColorButton(Colors::deepOrange);
++  pressed = true;
++  pressedAt = xTaskGetTickCount();
++  return true;
++}
++
++void Viewfinder::Refresh() {
++  if (!ready || lvgl.IsScrolling()) {
++    return;
++  }
++  if (pressed && xTaskGetTickCount() - pressedAt > pdMS_TO_TICKS(300)) {
++    pressed = false;
++    ColorButton(LV_COLOR_WHITE);
++  }
++  if (!ViewfinderService::BeginFrame()) {
++    // A frozen picture looks like a working one, so say so when the stream stops
++    if (message == nullptr && xTaskGetTickCount() - lastFrame > pdMS_TO_TICKS(2000)) {
++      lvgl.WaitForDisplay(); // LVGL is about to use its drawing memory again
++      ShowMessage("No picture\nfrom phone");
++    }
++    return;
++  }
++  if (message != nullptr) {
++    lv_obj_del(message);
++    message = nullptr;
++    lv_refr_now(nullptr);
++  }
++  lvgl.WaitForDisplay(); // LVGL's last drawing may still be on its way
++  vf_decoder_frame(decoder);
++  ViewfinderService::EndFrame();
++  lastFrame = xTaskGetTickCount();
++  // LVGL counts the period from the start of a task. A picture takes about 100 ms, so without this the task would be
++  // due again at once, lv_task_handler() would rarely return, and the button and touch would wait for seconds.
++  lv_task_reset(refreshTask);
++}
+diff --git a/src/displayapp/screens/Viewfinder.h b/src/displayapp/screens/Viewfinder.h
+new file mode 100644
+index 0000000..1bbb122
+--- /dev/null
++++ b/src/displayapp/screens/Viewfinder.h
+@@ -0,0 +1,57 @@
++#pragma once
++
++#include "displayapp/apps/Apps.h"
++#include "displayapp/screens/Screen.h"
++#include "displayapp/Controllers.h"
++#include "displayapp/LittleVgl.h"
++#include "systemtask/SystemTask.h"
++#include "systemtask/WakeLock.h"
++#include "Symbols.h"
++
++struct vf_decoder;
++
++namespace Pinetime {
++  namespace Applications {
++    namespace Screens {
++      // Shows the phone's camera picture. Frames are decoded and sent to the display directly, past LVGL.
++      class Viewfinder : public Screen {
++      public:
++        Viewfinder(System::SystemTask& systemTask, Components::LittleVgl& lvgl);
++        ~Viewfinder() override;
++        void Refresh() override;
++        bool OnTouchEvent(TouchEvents event) override;
++
++      private:
++        void ShowMessage(const char* text);
++        void ColorButton(lv_color_t color);
++
++        Components::LittleVgl& lvgl;
++        System::WakeLock wakeLock;
++        lv_task_t* refreshTask;
++        lv_obj_t* message = nullptr;
++        lv_obj_t* button = nullptr;
++        uint8_t* ring;
++        vf_decoder* decoder;
++        uint8_t* stripe;
++        bool ready = false;
++        TickType_t lastFrame = 0;
++        TickType_t pressedAt = 0;
++        bool pressed = false;
++      };
++    }
++
++    template <>
++    struct AppTraits<Apps::Viewfinder> {
++      static constexpr Apps app = Apps::Viewfinder;
++      static constexpr const char* icon = Screens::Symbols::eye;
++
++      static Screens::Screen* Create(AppControllers& controllers) {
++        return new Screens::Viewfinder(*controllers.systemTask, controllers.lvgl);
++      };
++
++      static bool IsAvailable(Pinetime::Controllers::FS& /*filesystem*/) {
++        return true;
++      };
++    };
++  }
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index d0ab3e4..891dc97 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -315,6 +315,7 @@ void enable_dcdc_regulator() {
+ 
+ int main() {
+   enable_dcdc_regulator();
++  NRF_NVMC->ICACHECNF = NVMC_ICACHECNF_CACHEEN_Enabled; // flash has wait states without it
+   logger.Init();
+ 
+   nrf_drv_clock_init();
+diff --git a/src/touchhandler/TouchHandler.cpp b/src/touchhandler/TouchHandler.cpp
+index b29f951..6b1ab2a 100644
+--- a/src/touchhandler/TouchHandler.cpp
++++ b/src/touchhandler/TouchHandler.cpp
+@@ -60,7 +60,12 @@ bool TouchHandler::ProcessTouchInfo(Drivers::Cst816S::TouchInfos info) {
+     gestureReleased = true;
+   }
+ 
+-  currentTouchPoint = {info.x, info.y, info.touching};
++  if (info.touching) {
++    currentTouchPoint = {info.x, info.y, true};
++  } else {
++    // Keep the position: an app that was busy drawing sees a short tap only after the finger has left
++    currentTouchPoint.touching = false;
++  }
+ 
+   return true;
+ }

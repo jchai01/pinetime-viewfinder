@@ -1,0 +1,54 @@
+[
+ {
+  "packets": 4174,
+  "payload": 244,
+  "seconds": 15.5,
+  "KBps": 65.6,
+  "lost": 3,
+  "order_ok": false,
+  "sec_min": 61.0,
+  "sec_p5": 61.0,
+  "sec_max": 72.5,
+  "longest_gap_ms": 58,
+  "extra_delay_p95_ms": 769
+ },
+ {
+  "packets": 5055,
+  "payload": 244,
+  "seconds": 15.8,
+  "KBps": 77.9,
+  "lost": 0,
+  "order_ok": true,
+  "sec_min": 73.0,
+  "sec_p5": 73.0,
+  "sec_max": 85.6,
+  "longest_gap_ms": 40,
+  "extra_delay_p95_ms": 1371
+ },
+ {
+  "packets": 3646,
+  "payload": 244,
+  "seconds": 16.3,
+  "KBps": 54.7,
+  "lost": 0,
+  "order_ok": true,
+  "sec_min": 29.3,
+  "sec_p5": 29.3,
+  "sec_max": 75.6,
+  "longest_gap_ms": 179,
+  "extra_delay_p95_ms": 1273
+ },
+ {
+  "packets": 5049,
+  "payload": 244,
+  "seconds": 16.1,
+  "KBps": 76.6,
+  "lost": 0,
+  "order_ok": true,
+  "sec_min": 62.0,
+  "sec_p5": 62.0,
+  "sec_max": 99.8,
+  "longest_gap_ms": 91,
+  "extra_delay_p95_ms": 1423
+ }
+]

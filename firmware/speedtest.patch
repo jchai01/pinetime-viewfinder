@@ -1,0 +1,413 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index e4a354d..4ba8d10 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -393,6 +393,7 @@ list(APPEND SOURCE_FILES
+         displayapp/screens/Steps.cpp
+         displayapp/screens/Timer.cpp
+         displayapp/screens/Dice.cpp
++        displayapp/screens/SpeedTest.cpp
+         displayapp/screens/PassKey.cpp
+         displayapp/screens/Error.cpp
+         displayapp/screens/Alarm.cpp
+@@ -463,6 +464,7 @@ list(APPEND SOURCE_FILES
+         components/ble/BatteryInformationService.cpp
+         components/ble/FSService.cpp
+         components/ble/ImmediateAlertService.cpp
++        components/ble/SpeedTestService.cpp
+         components/ble/ServiceDiscovery.cpp
+         components/ble/HeartRateService.cpp
+         components/ble/MotionService.cpp
+@@ -533,6 +535,7 @@ list(APPEND RECOVERY_SOURCE_FILES
+         components/ble/BatteryInformationService.cpp
+         components/ble/FSService.cpp
+         components/ble/ImmediateAlertService.cpp
++        components/ble/SpeedTestService.cpp
+         components/ble/ServiceDiscovery.cpp
+         components/ble/NavigationService.cpp
+         components/ble/HeartRateService.cpp
+@@ -796,6 +799,10 @@ add_definitions(-D__STACK_SIZE=1024)
+ add_definitions(-D__HEAP_SIZE=0)
+ add_definitions(-DMYNEWT_VAL_BLE_LL_RFMGMT_ENABLE_TIME=1500)
+ add_definitions(-DLFS_CONFIG=libs/lfs_config.h)
++option(BLE_FAST "Enable BLE data length extension and 2M PHY" OFF)
++if(BLE_FAST)
++  add_definitions(-DMYNEWT_VAL_BLE_LL_CFG_FEAT_DATA_LEN_EXT=1 -DMYNEWT_VAL_BLE_LL_CFG_FEAT_LE_2M_PHY=1)
++endif()
+ 
+ # _sbrk is purposefully not implemented so that builds fail when it is used
+ add_link_options(-Wl,-wrap=malloc -Wl,-wrap=free -Wl,-wrap=calloc -Wl,-wrap=realloc -Wl,-wrap=_malloc_r -Wl,-wrap=_sbrk)
+diff --git a/src/components/ble/NimbleController.cpp b/src/components/ble/NimbleController.cpp
+index 5059007..e7439ce 100644
+--- a/src/components/ble/NimbleController.cpp
++++ b/src/components/ble/NimbleController.cpp
+@@ -98,6 +98,7 @@ void NimbleController::Init() {
+   heartRateService.Init();
+   motionService.Init();
+   fsService.Init();
++  speedTestService.Init();
+ 
+   int rc;
+   rc = ble_hs_util_ensure_addr(0);
+diff --git a/src/components/ble/NimbleController.h b/src/components/ble/NimbleController.h
+index 597ef0c..9878772 100644
+--- a/src/components/ble/NimbleController.h
++++ b/src/components/ble/NimbleController.h
+@@ -20,6 +20,7 @@
+ #include "components/ble/MusicService.h"
+ #include "components/ble/NavigationService.h"
+ #include "components/ble/ServiceDiscovery.h"
++#include "components/ble/SpeedTestService.h"
+ #include "components/ble/MotionService.h"
+ #include "components/ble/SimpleWeatherService.h"
+ #include "components/fs/FS.h"
+@@ -106,6 +107,7 @@ namespace Pinetime {
+       HeartRateService heartRateService;
+       MotionService motionService;
+       FSService fsService;
++      SpeedTestService speedTestService;
+       ServiceDiscovery serviceDiscovery;
+ 
+       uint8_t addrType;
+diff --git a/src/components/ble/SpeedTestService.cpp b/src/components/ble/SpeedTestService.cpp
+new file mode 100644
+index 0000000..690625e
+--- /dev/null
++++ b/src/components/ble/SpeedTestService.cpp
+@@ -0,0 +1,141 @@
++#include "components/ble/SpeedTestService.h"
++#include <FreeRTOS.h>
++#include <task.h>
++#define min
++#define max
++#include <controller/ble_ll_conn.h>
++#include <host/ble_att.h>
++#undef max
++#undef min
++#include <nrf_log.h>
++
++extern "C" struct ble_ll_conn_sm* ble_ll_conn_find_active_conn(uint16_t handle);
++
++using namespace Pinetime::Controllers;
++
++namespace {
++  // 7a1e000X-5b1d-4c6e-9f00-70696e657631
++  constexpr ble_uuid128_t MakeUuid(uint8_t x) {
++    return {.u = {.type = BLE_UUID_TYPE_128},
++            .value = {0x31, 0x76, 0x65, 0x6e, 0x69, 0x70, 0x00, 0x9f, 0x6e, 0x4c, 0x1d, 0x5b, x, 0x00, 0x1e, 0x7a}};
++  }
++
++  constexpr ble_uuid128_t serviceUuid = MakeUuid(1);
++  constexpr ble_uuid128_t dataUuid = MakeUuid(2);
++  constexpr ble_uuid128_t resultUuid = MakeUuid(3);
++
++  SpeedTestService::Stats stats;
++
++  uint32_t ToMs(uint32_t ticks) {
++    return static_cast<uint64_t>(ticks) * 1000 / configTICK_RATE_HZ;
++  }
++
++  int Callback(uint16_t connectionHandle, uint16_t attributeHandle, struct ble_gatt_access_ctxt* context, void* arg) {
++    return static_cast<SpeedTestService*>(arg)->OnAccess(connectionHandle, attributeHandle, context);
++  }
++}
++
++SpeedTestService::SpeedTestService()
++  : characteristics {
++      {.uuid = &dataUuid.u, .access_cb = Callback, .arg = this, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP, .val_handle = &dataHandle},
++      {.uuid = &resultUuid.u, .access_cb = Callback, .arg = this, .flags = BLE_GATT_CHR_F_READ, .val_handle = &resultHandle},
++      {0}},
++    services {{.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &serviceUuid.u, .characteristics = characteristics}, {0}} {
++}
++
++void SpeedTestService::Init() {
++  int res = ble_gatts_count_cfg(services);
++  ASSERT(res == 0);
++  res = ble_gatts_add_svcs(services);
++  ASSERT(res == 0);
++}
++
++SpeedTestService::Stats SpeedTestService::Snapshot() {
++  taskENTER_CRITICAL();
++  Stats copy = stats;
++  taskEXIT_CRITICAL();
++  return copy;
++}
++
++int SpeedTestService::OnAccess(uint16_t connectionHandle, uint16_t attributeHandle, ble_gatt_access_ctxt* context) {
++  if (attributeHandle == dataHandle && context->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
++    OnPacket(connectionHandle, context->om);
++    return 0;
++  }
++  if (attributeHandle == resultHandle && context->op == BLE_GATT_ACCESS_OP_READ_CHR) {
++    Stats copy = Snapshot();
++    copy.minFreeHeap = xPortGetMinimumEverFreeHeapSize();
++    return os_mbuf_append(context->om, &copy, sizeof(copy)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
++  }
++  return BLE_ATT_ERR_UNLIKELY;
++}
++
++void SpeedTestService::OnPacket(uint16_t connectionHandle, const os_mbuf* om) {
++  uint8_t header[4];
++  const uint16_t length = OS_MBUF_PKTLEN(om);
++  if (length < 8 || os_mbuf_copydata(om, 0, sizeof(header), header) != 0) {
++    return;
++  }
++  const uint32_t sequence =
++    static_cast<uint32_t>(header[0]) << 24 | static_cast<uint32_t>(header[1]) << 16 | static_cast<uint32_t>(header[2]) << 8 | header[3];
++  const uint32_t now = xTaskGetTickCount();
++
++  // Link details are looked up rarely so that they do not affect the measurement
++  Stats link;
++  const bool readLink = sequence == 0 || sequence % 256 == 64;
++  if (readLink) {
++    uint8_t txPhy = 0;
++    ble_gap_read_le_phy(connectionHandle, &txPhy, &link.rxPhy);
++    link.mtu = ble_att_mtu(connectionHandle);
++    struct ble_gap_conn_desc desc;
++    if (ble_gap_conn_find(connectionHandle, &desc) == 0) {
++      link.interval = desc.conn_itvl;
++    }
++    const auto* connection = ble_ll_conn_find_active_conn(connectionHandle);
++    link.maxRxOctets = connection != nullptr ? connection->eff_max_rx_octets : 0;
++  }
++
++  taskENTER_CRITICAL();
++  if (sequence == 0) { // a new run
++    stats = Stats {};
++#if MYNEWT_VAL(BLE_LL_CFG_FEAT_DATA_LEN_EXT) && MYNEWT_VAL(BLE_LL_CFG_FEAT_LE_2M_PHY)
++    stats.fastBuild = 1;
++#endif
++    nextSequence = 0;
++    startTick = lastTick = windowStart = now;
++    windowBytes = 0;
++  }
++  if (readLink) {
++    stats.rxPhy = link.rxPhy;
++    stats.maxRxOctets = link.maxRxOctets;
++    stats.mtu = link.mtu;
++    stats.interval = link.interval;
++  }
++
++  // Close every full second that has passed, including ones in which nothing arrived
++  while (now - windowStart >= configTICK_RATE_HZ) {
++    if (windowStart == startTick || windowBytes < stats.slowestSecond) {
++      stats.slowestSecond = windowBytes;
++    }
++    stats.lastSecond = windowBytes;
++    windowBytes = 0;
++    windowStart += configTICK_RATE_HZ;
++  }
++
++  if (sequence < nextSequence) {
++    stats.repeated++;
++  } else {
++    stats.lost += sequence - nextSequence;
++    nextSequence = sequence + 1;
++    stats.packets++;
++    stats.bytes += length;
++    windowBytes += length;
++  }
++  const uint32_t gap = ToMs(now - lastTick);
++  if (gap > stats.longestGapMs) {
++    stats.longestGapMs = gap;
++  }
++  lastTick = now;
++  stats.elapsedMs = ToMs(now - startTick);
++  taskEXIT_CRITICAL();
++}
+diff --git a/src/components/ble/SpeedTestService.h b/src/components/ble/SpeedTestService.h
+new file mode 100644
+index 0000000..69034f9
+--- /dev/null
++++ b/src/components/ble/SpeedTestService.h
+@@ -0,0 +1,55 @@
++#pragma once
++#include <cstdint>
++#define min // workaround: nimble's min/max macros conflict with libstdc++
++#define max
++#include <host/ble_gap.h>
++#undef max
++#undef min
++
++namespace Pinetime {
++  namespace Controllers {
++    // Receives numbered packets (big-endian u32 sequence, u32 sender ms, filler) and only counts them.
++    // The phone reads the result back from a second characteristic.
++    class SpeedTestService {
++    public:
++      struct __attribute__((packed)) Stats { // sent little-endian to the phone
++        uint8_t version = 1;
++        uint8_t fastBuild = 0;
++        uint8_t rxPhy = 0;       // 1 = 1M, 2 = 2M
++        uint8_t maxRxOctets = 0; // link-layer payload the watch accepts: 27 = no length extension
++        uint16_t mtu = 0;
++        uint16_t interval = 0; // connection interval, 1.25 ms units
++        uint32_t packets = 0;
++        uint32_t bytes = 0;
++        uint32_t lost = 0;
++        uint32_t repeated = 0;
++        uint32_t elapsedMs = 0;
++        uint32_t slowestSecond = 0; // bytes in the slowest full second
++        uint32_t lastSecond = 0;    // bytes in the latest full second
++        uint32_t longestGapMs = 0;
++        uint32_t minFreeHeap = 0;
++      };
++      static_assert(sizeof(Stats) == 44);
++
++      SpeedTestService();
++      void Init();
++      int OnAccess(uint16_t connectionHandle, uint16_t attributeHandle, ble_gatt_access_ctxt* context);
++
++      static Stats Snapshot(); // for the screen; updated by the Bluetooth task
++
++    private:
++      void OnPacket(uint16_t connectionHandle, const os_mbuf* om);
++
++      struct ble_gatt_chr_def characteristics[3];
++      struct ble_gatt_svc_def services[2];
++      uint16_t dataHandle = 0;
++      uint16_t resultHandle = 0;
++
++      uint32_t nextSequence = 0;
++      uint32_t startTick = 0;
++      uint32_t lastTick = 0;
++      uint32_t windowStart = 0;
++      uint32_t windowBytes = 0;
++    };
++  }
++}
+diff --git a/src/displayapp/UserApps.h b/src/displayapp/UserApps.h
+index 25926ed..21b40a7 100644
+--- a/src/displayapp/UserApps.h
++++ b/src/displayapp/UserApps.h
+@@ -4,6 +4,7 @@
+ 
+ #include "displayapp/screens/Alarm.h"
+ #include "displayapp/screens/Dice.h"
++#include "displayapp/screens/SpeedTest.h"
+ #include "displayapp/screens/Timer.h"
+ #include "displayapp/screens/Twos.h"
+ #include "displayapp/screens/Tile.h"
+diff --git a/src/displayapp/apps/Apps.h.in b/src/displayapp/apps/Apps.h.in
+index d440b59..ab26f58 100644
+--- a/src/displayapp/apps/Apps.h.in
++++ b/src/displayapp/apps/Apps.h.in
+@@ -29,6 +29,7 @@ namespace Pinetime {
+       Calculator,
+       Steps,
+       Dice,
++      SpeedTest,
+       Weather,
+       PassKey,
+       QuickSettings,
+diff --git a/src/displayapp/apps/CMakeLists.txt b/src/displayapp/apps/CMakeLists.txt
+index 93196ed..84cc639 100644
+--- a/src/displayapp/apps/CMakeLists.txt
++++ b/src/displayapp/apps/CMakeLists.txt
+@@ -1,7 +1,8 @@
+ if(DEFINED ENABLE_USERAPPS)
+     set(USERAPP_TYPES ${ENABLE_USERAPPS} CACHE STRING "List of user apps to build into the firmware")
+ else ()
+-    set(DEFAULT_USER_APP_TYPES "Apps::StopWatch")
++    set(DEFAULT_USER_APP_TYPES "Apps::SpeedTest")
++    set(DEFAULT_USER_APP_TYPES "${DEFAULT_USER_APP_TYPES}, Apps::StopWatch")
+     set(DEFAULT_USER_APP_TYPES "${DEFAULT_USER_APP_TYPES}, Apps::Alarm")
+     set(DEFAULT_USER_APP_TYPES "${DEFAULT_USER_APP_TYPES}, Apps::Timer")
+     set(DEFAULT_USER_APP_TYPES "${DEFAULT_USER_APP_TYPES}, Apps::Steps")
+diff --git a/src/displayapp/screens/SpeedTest.cpp b/src/displayapp/screens/SpeedTest.cpp
+new file mode 100644
+index 0000000..b704b97
+--- /dev/null
++++ b/src/displayapp/screens/SpeedTest.cpp
+@@ -0,0 +1,43 @@
++#include "displayapp/screens/SpeedTest.h"
++#include "components/ble/SpeedTestService.h"
++
++using namespace Pinetime::Applications::Screens;
++
++SpeedTest::SpeedTest(System::SystemTask& systemTask) : wakeLock(systemTask) {
++  speed = lv_label_create(lv_scr_act(), nullptr);
++  lv_obj_set_style_local_text_font(speed, LV_LABEL_PART_MAIN, LV_STATE_DEFAULT, &jetbrains_mono_42);
++  details = lv_label_create(lv_scr_act(), nullptr);
++  lv_obj_set_pos(details, 0, 75);
++  wakeLock.Lock();
++  refreshTask = lv_task_create(RefreshTaskCallback, 1000, LV_TASK_PRIO_MID, this);
++  Refresh();
++}
++
++SpeedTest::~SpeedTest() {
++  lv_task_del(refreshTask);
++  lv_obj_clean(lv_scr_act());
++}
++
++void SpeedTest::Refresh() {
++  const auto s = Controllers::SpeedTestService::Snapshot();
++  // KB = 1000 bytes; bytes per ms is the same number
++  const unsigned long now = s.lastSecond / 100;
++  const unsigned long average = s.elapsedMs > 0 ? static_cast<unsigned long>(static_cast<uint64_t>(s.bytes) * 10 / s.elapsedMs) : 0;
++  lv_label_set_text_fmt(speed, "%lu.%lu", now / 10, now % 10);
++  lv_obj_align(speed, lv_scr_act(), LV_ALIGN_IN_TOP_MID, 0, 15);
++  lv_label_set_text_fmt(details,
++                        "KB/s   avg %lu.%lu\n"
++                        "slowest %lu.%lu\n"
++                        "lost %lu  time %lus\n"
++                        "PHY %uM  len %u\n"
++                        "%s radio",
++                        average / 10,
++                        average % 10,
++                        static_cast<unsigned long>(s.slowestSecond / 1000),
++                        static_cast<unsigned long>(s.slowestSecond / 100 % 10),
++                        static_cast<unsigned long>(s.lost),
++                        static_cast<unsigned long>(s.elapsedMs / 1000),
++                        s.rxPhy,
++                        s.maxRxOctets,
++                        MYNEWT_VAL_BLE_LL_CFG_FEAT_DATA_LEN_EXT ? "fast" : "stock");
++}
+diff --git a/src/displayapp/screens/SpeedTest.h b/src/displayapp/screens/SpeedTest.h
+new file mode 100644
+index 0000000..534efdc
+--- /dev/null
++++ b/src/displayapp/screens/SpeedTest.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include "displayapp/apps/Apps.h"
++#include "displayapp/screens/Screen.h"
++#include "displayapp/Controllers.h"
++#include "systemtask/SystemTask.h"
++#include "systemtask/WakeLock.h"
++#include "Symbols.h"
++
++namespace Pinetime {
++  namespace Applications {
++    namespace Screens {
++      class SpeedTest : public Screen {
++      public:
++        explicit SpeedTest(System::SystemTask& systemTask);
++        ~SpeedTest() override;
++        void Refresh() override;
++
++      private:
++        lv_obj_t* speed;
++        lv_obj_t* details;
++        lv_task_t* refreshTask;
++        System::WakeLock wakeLock;
++      };
++    }
++
++    template <>
++    struct AppTraits<Apps::SpeedTest> {
++      static constexpr Apps app = Apps::SpeedTest;
++      static constexpr const char* icon = Screens::Symbols::stopWatch;
++
++      static Screens::Screen* Create(AppControllers& controllers) {
++        return new Screens::SpeedTest(*controllers.systemTask);
++      };
++
++      static bool IsAvailable(Pinetime::Controllers::FS& /*filesystem*/) {
++        return true;
++      };
++    };
++  }
++}

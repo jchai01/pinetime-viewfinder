@@ -1,0 +1,14 @@
+# fetched by setup.sh and emulator/build.sh
+InfiniTime/
+InfiniTime.part/
+InfiniEmu/
+firmware/tools/
+# built
+build-*/
+emulator/build/
+emulator/vfemu
+*.log
+__pycache__/
+# clips
+*.mp4
+*.gray
