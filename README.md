@@ -59,27 +59,66 @@ froze or broke up, and whether the button took a photo. A failure is just as use
 
 ## Demo without a watch
 
-On Linux with Bluetooth, SDL2, `python3-dbus` and `python3-gi`, after building the emulator and firmware (below):
+This reproduces the [demo video](https://youtube.com/shorts/mxs_hkfROPw). Tested with Linux (Ubuntu 22) with Bluetooth and a phone with Android 13 or later. The watch firmware and phone app are included, so only the emulator has to be built.
+
+**1. Get the project and build the emulator**
+
+```
+sudo apt install git gcc g++ cmake libpng-dev libsdl2-dev bluez python3-dbus python3-gi adb
+git clone https://github.com/jchai01/pinetime-viewfinder.git
+cd pinetime-viewfinder
+emulator/build.sh
+```
+
+**2. Install the app on the phone**
+
+```
+adb install phone/app/viewfinder.apk
+```
+
+The cable is not needed after this. You can also copy the APK to the phone and open it there.
+
+**3. Allow the watch to take photos**
+
+Open **Watch viewfinder** on the phone, tap **Allow photos from the watch** and switch on **Watch viewfinder shutter**. If Android calls it a restricted setting, open the app's App info page, tap the three dots, choose **Allow restricted settings** and try again.
+
+**4. Start the watch**
+
+Turn on Bluetooth on the PC and the phone, but do not pair them. Then run:
 
 ```
 emulator/demo.py
 ```
 
-Click to tap, drag to swipe; the space bar is the side button. Then follow steps 3 to 5 above. Do not pair the phone with the PC.
-If the connection keeps dropping, disconnect the phone's ordinary Bluetooth connection to the PC.
+A PineTime window opens and the terminal prints `waiting for the phone`. The `Unknown ST7789 command` lines are harmless. In the window, click to tap and drag to swipe; the space bar is the side button. Swipe up from the clock and click the eye icon. The watch shows "Waiting for phone camera".
+
+**5. Connect the phone**
+
+In the phone app, tap **Start**, allow nearby devices if asked, choose to share one app and pick your camera. If Android asks which app to open, choose the camera again. The terminal prints `phone connected` and the camera picture appears on the watch.
+
+**If it does not work**
+
+- `No Bluetooth on this PC`: the Bluetooth service is stopped or the adapter is switched off. Run `sudo systemctl start bluetooth` and `rfkill unblock bluetooth`, wait a few seconds and try again.
+- `No module named dbus`: another Python is being used. Run `/usr/bin/python3 emulator/demo.py`.
+- The phone does not connect or keeps dropping: disconnect or unpair the phone and PC in their Bluetooth settings, then tap **Stop** and **Start**.
+- To check the connection alone, tap **Test without the camera**, which sends a test picture.
 
 ## Build
 
-The firmware and phone app are included ready built; the emulator is not. To build on Linux (x86-64):
+Only needed if you want to change the code. For the demo, `emulator/build.sh` is enough. To build everything on Linux (x86-64):
 
 ```
 ./setup.sh              # fetches the compiler, Nordic SDK and InfiniTime, about 2 GB
 viewfinder/build.sh     # watch and emulator firmware
 emulator/build.sh       # fetches and builds the emulator (cmake, gcc, libpng, SDL2)
 phone/build.sh          # phone app (Android SDK 34, build tools 35.0.0, a debug keystore)
+```
 
-emulator/test/run.sh    # tests: streaming, packet loss, shutter button
-phone/test/run.sh       # tests: preview finder, encoder
+The automatic tests need no phone and only print results; they do not show the demo:
+
+```
+emulator/test/run.sh    # streaming, packet loss, shutter button (needs Java and numpy)
+phone/test/run.sh       # preview finder, encoder (needs Java and numpy)
 ```
 
 An app you build yourself has a different signature, so uninstall the ready-built one first.
@@ -98,4 +137,3 @@ An app you build yourself has a different signature, so uninstall the ready-buil
 ## Credits
 
 [InfiniTime](https://github.com/InfiniTimeOrg/InfiniTime) and [InfiniEmu](https://github.com/pipe01/InfiniEmu), both GPL-3.0; the patches here are under the same licence. The code was written with AI assistance (Claude).
-

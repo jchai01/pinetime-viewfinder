@@ -92,9 +92,13 @@ def main():
     global status
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus, loop = dbus.SystemBus(), GLib.MainLoop()
-    adapter = bus.get_object("org.bluez", "/org/bluez/hci0")
-    if not dbus.Interface(adapter, PROPS).Get("org.bluez.Adapter1", "Powered"):
-        sys.exit("Turn on this PC's Bluetooth first")
+    try:
+        adapter = bus.get_object("org.bluez", "/org/bluez/hci0")
+        powered = dbus.Interface(adapter, PROPS).Get("org.bluez.Adapter1", "Powered")
+    except dbus.exceptions.DBusException as e:
+        sys.exit("No Bluetooth on this PC. Try:  sudo systemctl start bluetooth; rfkill unblock bluetooth\n(%s)" % e.get_dbus_message())
+    if not powered:
+        sys.exit("This PC's Bluetooth is off. Turn it on in the settings, or run:  bluetoothctl power on")
     app = App(bus, "/viewfinder")
     service = Obj(bus, "/viewfinder/s", G + "Service1", {"UUID": SERVICE, "Primary": True})
     path = dbus.ObjectPath(service.path)
