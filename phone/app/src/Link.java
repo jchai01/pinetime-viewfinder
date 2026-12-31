@@ -22,7 +22,7 @@ final class Link {
   private final byte[] grey = new byte[Encoder.W * Encoder.H], frame = new byte[60000];
   private BluetoothLeScanner scanner; private BluetoothGatt gatt; private BluetoothGattCharacteristic data;
   private boolean closed, scanning, ready, writing;
-  private int payload, seq, quality = 72;
+  private int payload, seq, quality = 72, misses;
   // stream positions, as in the watch: a frame takes its length + 2
   private int end, start, consumed, shown = -1, dropped, shutter; private int length, offset; private boolean have, needKey;
   private long sentAt, keyAt, pictureAt, shownAt;
@@ -56,6 +56,17 @@ final class Link {
   private void drop() { stopScan(); ready = writing = have = false; data = null; if (gatt != null) { gatt.disconnect(); gatt.close(); gatt = null; } }
   private void retry(String why) { drop(); if (!closed) { say(why); h.postDelayed(this::scan, 1500); } }
 
+  /** Android remembers a watch's services, so after new firmware it can miss ours. Clear that and look again, then reconnect once. */
+  private void missing(BluetoothGatt g, int status) {
+    boolean cleared = false;
+    try { cleared = (Boolean) BluetoothGatt.class.getMethod("refresh").invoke(g); } catch (Exception e) { Log.w("VIEWFINDER", "refresh", e); }   // not a public method
+    Log.i("VIEWFINDER", "service missing, status " + status + ", " + g.getServices().size() + " services, cache cleared " + cleared);
+    misses++;
+    if (misses == 1) { say("Refreshing the watch's services"); h.postDelayed(() -> { if (g == gatt && !g.discoverServices()) retry("Reconnecting"); }, 1000); }
+    else if (misses == 2) retry("Reconnecting");
+    else { closed = true; say("Viewfinder service not found. If the firmware is on the watch, forget the watch in the phone's Bluetooth settings, turn Bluetooth off and on, and try again"); drop(); }
+  }
+
   // The callbacks run on h. Android allows one request at a time, so each step starts the next.
   private final BluetoothGattCallback callback = new BluetoothGattCallback() {
     private boolean asked, looking;
@@ -70,7 +81,8 @@ final class Link {
     @Override public void onMtuChanged(BluetoothGatt g, int mtu, int status) { payload = Math.min(mtu - 3, 244); if (asked && !looking) { looking = true; g.discoverServices(); } }
     @Override public void onServicesDiscovered(BluetoothGatt g, int status) {
       BluetoothGattService s = g.getService(SERVICE);
-      if (s == null) { closed = true; say("This watch does not have the viewfinder firmware"); drop(); return; }
+      if (s == null) { missing(g, status); return; }
+      misses = 0;
       data = s.getCharacteristic(DATA);
       BluetoothGattCharacteristic c = s.getCharacteristic(STATUS);
       g.setCharacteristicNotification(c, true);
