@@ -24,14 +24,14 @@ public class Main extends Activity {
     l.addView(help);
     button(l, "Start", () -> begin(false)); button(l, "Test without the camera", () -> begin(true)); button(l, "Stop", () -> stopService(new Intent(this, Capture.class)));
     photos = new Button(this); photos.setOnClickListener(v -> startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))); l.addView(photos);
-    text = new TextView(this); text.setTextSize(18); text.setPadding(0, 40, 0, 0); l.addView(text);
-    setContentView(l); onNewIntent(getIntent());
+    text = new TextView(this); text.setTextSize(18); text.setTextIsSelectable(true); text.setPadding(0, 40, 0, 0); l.addView(text);
+    ScrollView all = new ScrollView(this); all.addView(l); setContentView(all); onNewIntent(getIntent());
   }
   private void button(LinearLayout l, String s, Runnable r) { Button b = new Button(this); b.setText(s); b.setOnClickListener(v -> r.run()); l.addView(b); }
   @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); if (i.getBooleanExtra("test", false)) { i.removeExtra("test"); begin(true); } }
   @Override protected void onResume() { super.onResume(); show.run(); }
   @Override protected void onPause() { super.onPause(); h.removeCallbacks(show); }
-  private final Runnable show = new Runnable() { @Override public void run() { text.setText(Capture.status); photos.setText(Shutter.enabled() ? "Photos from the watch: allowed" : "Allow photos from the watch"); h.postDelayed(this, 500); } };
+  private final Runnable show = new Runnable() { @Override public void run() { String s = Capture.status + (Capture.history.isEmpty() ? "" : "\n\nEarlier:" + Capture.history); if (!s.contentEquals(text.getText())) text.setText(s); photos.setText(Shutter.enabled() ? "Photos from the watch: allowed" : "Allow photos from the watch"); h.postDelayed(this, 500); } };
 
   private void begin(boolean t) {
     test = t;

@@ -15,7 +15,7 @@ import java.nio.ByteBuffer;
 /** Runs while the watch shows the picture: takes the screen (or a test picture), hands it to Link. */
 public class Capture extends Service implements Link.Source {
   static final String STOP = "stop", RESULT = "result", TEST = "test";
-  static volatile String status = "Stopped"; static volatile boolean running;
+  static volatile String status = "Stopped", history = ""; static volatile boolean running;
   private HandlerThread thread; private Handler h; private Link link; private MediaProjection projection; private VirtualDisplay display; private ImageReader reader;
   private Notification.Builder note; private Image latest; private boolean test; private int w, height; private byte[] screen; private byte[] pattern; private final Preview preview = new Preview();
 
@@ -24,7 +24,7 @@ public class Capture extends Service implements Link.Source {
   @Override public int onStartCommand(Intent i, int flags, int id) {
     if (i == null || STOP.equals(i.getAction())) { stopSelf(); return START_NOT_STICKY; }
     if (running) return START_NOT_STICKY;
-    running = true; test = i.getBooleanExtra(TEST, false); status = "Starting";
+    running = true; test = i.getBooleanExtra(TEST, false); status = "Starting"; history = "";
     NotificationManager m = getSystemService(NotificationManager.class);
     m.createNotificationChannel(new NotificationChannel("v", "Viewfinder", NotificationManager.IMPORTANCE_LOW));
     note = new Notification.Builder(this, "v").setSmallIcon(android.R.drawable.ic_menu_camera).setContentTitle("Watch viewfinder").setOngoing(true).setOnlyAlertOnce(true)
@@ -32,11 +32,17 @@ public class Capture extends Service implements Link.Source {
         .addAction(new Notification.Action.Builder(null, "Stop", PendingIntent.getService(this, 1, new Intent(this, Capture.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)).build());
     startForeground(1, note.build(), test ? ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION | ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
     thread = new HandlerThread("viewfinder", android.os.Process.THREAD_PRIORITY_DISPLAY); thread.start(); h = new Handler(thread.getLooper());
-    link = new Link(this, h, this, s -> { status = s; m.notify(1, note.setContentText(s).build()); });
+    link = new Link(this, h, this, new Link.Listener() {
+      @Override public void status(String s) { status = s; m.notify(1, note.setContentText(s).build()); }
+      @Override public void ended(String s) { android.util.Log.i("VIEWFINDER", "ended, " + s); remember(s); }
+    });
     if (test) makePattern(); else if (!startCapture(i.getParcelableExtra(RESULT, Intent.class))) { stopSelf(); return START_NOT_STICKY; }
     link.open();
     return START_NOT_STICKY;
   }
+
+  /** keeps the last few events for the start screen */
+  private static void remember(String s) { String all = history + "\n" + s; history = all.split("\n").length <= 9 ? all : all.substring(all.indexOf('\n', 1)); }
 
   private boolean startCapture(Intent consent) {
     projection = consent == null ? null : getSystemService(MediaProjectionManager.class).getMediaProjection(Activity.RESULT_OK, consent);
@@ -88,8 +94,12 @@ public class Capture extends Service implements Link.Source {
     return now;
   }
 
-  @Override public void shutter() {
+  @Override public void shutter() { shutter(3); }
+  private void shutter(int tries) {
     String wrong = test ? "Shutter tapped on the watch" : Shutter.press();
+    // the camera may still be opening or saving the photo before this one
+    if (!test && wrong != null && Shutter.enabled() && tries > 1) { h.postDelayed(() -> { if (running) shutter(tries - 1); }, 300); return; }
+    if (!test && wrong != null) remember("Photo: " + wrong + Shutter.seen.replace('\n', ' '));
     if (test) android.util.Log.i("VIEWFINDER", wrong);
     if (wrong != null) new Handler(Looper.getMainLooper()).post(() -> android.widget.Toast.makeText(this, wrong, android.widget.Toast.LENGTH_LONG).show());
   }
