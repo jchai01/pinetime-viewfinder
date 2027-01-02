@@ -17,6 +17,7 @@ public class Main extends Activity {
 
   @Override protected void onCreate(Bundle b) {
     super.onCreate(b);
+    try { setTitle(getTitle() + " " + getPackageManager().getPackageInfo(getPackageName(), 0).versionName); } catch (PackageManager.NameNotFoundException e) { /* own package, always there */ }
     LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); l.setPadding(48, 160, 48, 48);
     TextView help = new TextView(this); help.setTextSize(16);
     help.setText("Shows your camera app on a PineTime.\n\n1. Open the Viewfinder app on the watch.\n2. Tap Start and allow screen sharing. Android asks every time. Choose the camera app only, "

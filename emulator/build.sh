@@ -5,7 +5,8 @@ cd "$(dirname "$0")"
 if [ ! -d InfiniEmu ]; then
   git clone https://github.com/pipe01/InfiniEmu.git
   git -C InfiniEmu checkout -q 3d9eba873ac9ea986bf60fbf07c5ef73b12de886
-  git -C InfiniEmu submodule update --init --recursive
+  # some submodules have SSH addresses, which need a GitHub account; fetch them over HTTPS
+  git -C InfiniEmu -c url."https://github.com/".insteadOf="git@github.com:" submodule update --init --recursive
   git -C InfiniEmu apply ../infiniemu.patch
 fi
 cmake -S InfiniEmu -B build -DCMAKE_BUILD_TYPE=Release > build.log
